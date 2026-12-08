@@ -1,0 +1,16 @@
+{
+  "id": "honkai",
+  "name": "Honkai: Star Rail",
+  "bundle_id": "com.HoYoverse.hkrpgoversea",
+  "instructions": "Use touchscreen mode. If controller mode is active, ask to switch via the game's visible settings; do not invent touch targets. Read the screen, perform one bounded action, then inspect. Menus, virtual joystick, camera drags, battle controls and dialogue targets must be located from fresh screenshots. For simultaneous movement and camera use ipad_gesture with separate finger paths. During auto-battle wait 10\u201320 seconds between observations. Verify completion on result screens. Normal dailies cover earned Daily Training/Nameless Honor rewards and existing Assignments. Farming requires a named target and a Power limit or battle count. Do not spend Jade, Fuel, Reserved Power, pull Warps, claim Mail, change teams or advance story unless the user's request authorizes it. No routine or coordinate preset is guaranteed across updates.",
+  "settle_ms": 900,
+  "max_gesture_ms": 5000,
+  "screenshot_width": 1280,
+  "schema_version": 2,
+  "knowledge": {
+    "overview": "Honkai: Star Rail. Turn-based battles and real-time exploration. Verify current UI and input mode before interaction.",
+    "menus": "Text schema format: screen > visible control > destination [verification].\nUncalibrated: Phone menu > Daily Training; Phone menu > Assignments. Confirm labels and routes on the installed game before saving verified mappings.",
+    "controls": "Touch mode: exploration joystick and camera can use independent fingers via ipad_gesture. Battle controls depend on current turn. No fixed coordinates or button combinations have been calibrated for this iPad.",
+    "recipes": "Future format: name; preconditions; steps; expected result; recovery; last_verified; game_version; device_orientation. Recipes are descriptive text only; executing macros is not implemented."
+  }
+}

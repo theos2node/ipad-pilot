@@ -1,0 +1,16 @@
+{
+  "id": "general",
+  "name": "Any app or game",
+  "bundle_id": "",
+  "instructions": "Use screenshots to understand the current app. Coordinates refer to the returned image, not native pixels or iOS points. Observe after every meaningful transition. Use bounded gestures; verify visible results. Never assume an input succeeded from its delivery alone. Stop if the user takes over. Ask before purchases, deleting data, account changes, or spending resources outside the user's request.",
+  "settle_ms": 650,
+  "max_gesture_ms": 5000,
+  "screenshot_width": 1280,
+  "schema_version": 2,
+  "knowledge": {
+    "overview": "",
+    "menus": "",
+    "controls": "",
+    "recipes": ""
+  }
+}

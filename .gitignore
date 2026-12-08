@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+dist/
+work/
+WDA/
+*.app/
+*.xcresult/
+*.mobileprovision
+*.p12
+*.pem
+*.key
+admin.token
+config.json
+tunnel.yml
+frame.*
+*.log
