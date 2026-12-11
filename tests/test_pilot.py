@@ -189,7 +189,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(result['result']['protocolVersion'], '2025-06-18')
         _, result = self.rpc('tools/list')
-        self.assertEqual(len(result['result']['tools']), 17)
+        self.assertEqual(len(result['result']['tools']), 20)
         self.assertIn('ipad_gesture', [t['name'] for t in result['result']['tools']])
 
     def test_bad_capability_and_public_admin_are_denied(self):

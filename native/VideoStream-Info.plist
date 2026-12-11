@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.theodorepasquier.ipad-pilot.video</string>
+<key>CFBundleExecutable</key><string>PilotVideo</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>CFBundleName</key><string>iPad Pilot Video</string>
+<key>NSCameraUsageDescription</key><string>Show the USB-connected iPad screen in your private live viewer while you watch.</string>
+<key>NSMicrophoneUsageDescription</key><string>The USB iPad screen source is exposed as a combined media device. Pilot streams video only.</string>
+</dict></plist>

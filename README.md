@@ -7,7 +7,7 @@ The AI supplies decisions. Pilot supplies observations and bounded input. It doe
 ## Implementation
 
 - Small AppKit status window: connection health, missing prerequisites, Stop, Reconnect and Copy MCP URL. An optional LaunchAgent keeps control running independently of the window, with AC keep-awake, verified health checks and bounded recovery. Standalone mode still stops when the app quits.
-- Python standard-library HTTP/MCP service bound to loopback. No Electron, SwiftUI UI, Python imaging packages, or continuous preview stream.
+- Python standard-library HTTP/MCP service bound to loopback. No Electron, SwiftUI UI or Python imaging packages. Optional native on-demand live video uses a private browser viewer.
 - Signed WebDriverAgent/XCTest runner for screenshots, interface metadata and app management.
 - Native CoreDevice touch helper for up to five independently timed contacts on the tested macOS/iPadOS 27 setup.
 - Optional dedicated Cloudflare Tunnel for remote MCP access. Every installation has its own capability URL.
@@ -51,10 +51,15 @@ The default port is `127.0.0.1:8769`. The full `/mcp/<random-capability>` path i
 | Apps | `ipad_launch_app` |
 | Profiles and memory | `ipad_profiles`, `ipad_select_profile`, `ipad_get_profile`, `ipad_save_profile`, `ipad_update_notes` |
 | Session | `ipad_unlock`, `ipad_stop` |
+| Live view | `ipad_stream_status`, `ipad_stream_start`, `ipad_stream_stop` |
 
 Touch coordinates refer to the returned screenshot. Each input consumes its `observation_id`; changed app, orientation, profile, session or age invalidates it. Input returns a new screenshot. An uncertain input is never automatically replayed. Every finger releases within the bounded gesture.
 
 [Profiles and memory](docs/profiles.md) describe text menu maps and future recipes. [Unlock and session lifetime](docs/unlock-and-lifetime.md) distinguishes ordinary screen unlock from Xcode's separate authorization.
+
+## Live video
+
+[Private on-demand viewing](docs/live-video.md) adds hardware H.264 capture and browser HLS playback over the existing HTTPS connection. Video starts only while a viewer watches, and stops when the last viewer pauses, closes or loses its lease. There is no saved recording history. The video helper needs macOS Camera permission for the configured USB screen source.
 
 ## Provenance
 

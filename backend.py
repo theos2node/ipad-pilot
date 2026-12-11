@@ -34,6 +34,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from live_video import LiveVideo, handle_get as video_get, handle_post as video_post
 
 ROOT = Path(__file__).resolve().parent
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -243,6 +244,7 @@ class Pilot:
         self.config.setdefault('mcp_secret', secrets.token_urlsafe(32))
         self.config.setdefault('profile', 'general')
         self.config.setdefault('auto_connect', True)
+        self.config.setdefault('watch_secret', secrets.token_urlsafe(32))
         save_json(self.config_path, self.config)
         self.admin_token = admin_token
         self.port = port
@@ -277,6 +279,7 @@ class Pilot:
         self.last_error = None
         self.child_records = {}
         self.service_dir = None
+        self.video = LiveVideo(self, ROOT)
         self._profile_cache = None
         self.notes_dir = self.directory / 'Notes'
         self.notes_dir.mkdir(exist_ok=True, mode=0o700)
@@ -335,11 +338,12 @@ class Pilot:
         return next((p for p in profiles if p['id'] == self.config['profile']), profiles[0])
 
     def local_status(self):
+        video = self.video.status()
         with self.lock:
             base = self.config.get('public_url', '').rstrip('/')
             return {'phase': self.phase, 'message': self.message, 'enabled': self.enabled,
                     'device': self.device, 'devices': self.devices, 'usb_detected': bool(self.usb_udids), 'profile': self.profile(),
-                    'frame_id': self.frame_id, **self.health_status(),
+                    'frame_id': self.frame_id, **self.health_status(), 'stream': video, 'watch_url': self.video.link(),
                     'mcp_url': f'{base}/mcp/{self.config["mcp_secret"]}' if base else '',
                     'tunnel_ready': self.tunnel_ready, 'tunnel_message': self.tunnel_message,
                     'events': list(self.events), 'busy': self.busy, 'last_client_at': self.last_client_at}
@@ -348,7 +352,7 @@ class Pilot:
         # Never expose local admin credentials, paths, MCP secret or tunnel config.
         return {'phase': self.phase, 'message': self.message, 'enabled': self.enabled,
                 'device': self.device, 'profile': self.profile(), 'busy': self.busy,
-                'usb_detected': bool(self.usb_udids), **self.health_status(),
+                'usb_detected': bool(self.usb_udids), **self.health_status(), 'stream': self.video.status(),
                 'touch_capabilities': {'engine': 'CoreDevice' if self.native_enabled() else 'WebDriverAgent',
                                        'max_fingers': 5 if self.native_enabled() else 2, 'independent_start_times': self.native_enabled(),
                                        'max_duration_ms': self.profile()['max_gesture_ms']},
@@ -440,6 +444,9 @@ class Pilot:
             except OSError:
                 pass
         threading.Thread(target=drain, daemon=True).start()
+        return self.track_child(key, p)
+
+    def track_child(self, key, p):
         with self.lock:
             self.children[key] = p
             try:
@@ -815,6 +822,7 @@ class Pilot:
         return {'stopped': True}
 
     def disconnect_stopped(self):
+        self.video.stop(revoke=True)
         self.kill('touch')
         with self.action_lock:
             self.disconnect('Remote control stopped. Click Resume to reconnect.')
@@ -858,6 +866,12 @@ class Pilot:
                 self.config['profile'] = p['id']
                 save_json(self.config_path, self.config)
                 self.observation = None
+            return {'ok': True}
+        if action == 'rotate_watch_key':
+            self.video.stop(revoke=True)
+            with self.lock:
+                self.config['watch_secret'] = secrets.token_urlsafe(32)
+                save_json(self.config_path, self.config)
             return {'ok': True}
         if action == 'rotate_key':
             self.config['mcp_secret'] = secrets.token_urlsafe(32)
@@ -940,6 +954,14 @@ class Pilot:
         raise PilotError('Unlock was not confirmed. No retry sent; inspect device and use local Reconnect.')
 
     def call(self, name, args):
+        if name == 'ipad_stream_status':
+            return text_result(self.video.status())
+        if name == 'ipad_stream_start':
+            if not self.enabled:
+                raise PilotError('Remote access is stopped.')
+            return text_result({'watch_url': self.video.link(), 'stream': self.video.status(), 'next': 'Open this private link in a browser. Capture starts only while you watch.'})
+        if name == 'ipad_stream_stop':
+            return text_result(self.video.stop(revoke=True))
         if name == 'ipad_status':
             return text_result(self.remote_status())
         if name == 'ipad_profiles':
@@ -1049,6 +1071,7 @@ class Pilot:
         self.closing.set()
         self.epoch += 1
         # Stop remote ingress first, then the device helper and USB forwarder.
+        self.video.stop(revoke=True)
         self.kill('cloudflare')
         self.kill('awake')
         self.kill('touch')
@@ -1081,6 +1104,9 @@ def tools_list():
                 'annotations': {'readOnlyHint': read, 'destructiveHint': not read,
                                 'idempotentHint': read, 'openWorldHint': True}}
     return [
+        tool('ipad_stream_status', 'Inspect on-demand live video status. Does not start capture.', read=True),
+        tool('ipad_stream_start', 'Get the private view-only browser link. Capture starts only while a viewer watches; this call does not record or start continuous capture.', read=True),
+        tool('ipad_stream_stop', 'Stop live video, discard its RAM buffer and end current viewing sessions. MCP controls remain available.'),
         tool('ipad_status', 'Inspect wired iPad connection, current profile and operating instructions. Does not capture the screen.', read=True),
         tool('ipad_unlock', 'Wake and unlock this paired iPad using its system keypad. Optional numeric passcode is required only when locked and is never saved or echoed. Current calibrated routine supports four digits. One submission only; failed or uncertain attempts require local Reconnect. Does not approve Xcode/trust/security prompts. Requires an already running iPad helper.', {'passcode': {'type': 'string', 'pattern': '^[0-9]{4}$', 'description': 'Device passcode for this request only. Sensitive: do not put it in profile notes.'}}),
         tool('ipad_screenshot', 'See the iPad screen. Returns JPEG and observation_id, image dimensions and profile. All touch coordinates use this image.', read=True),
@@ -1114,7 +1140,7 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    server_version = 'iPadPilot/1.2'
+    server_version = 'iPadPilot/1.3'
 
     def log_message(self, *_):
         pass  # Capability URLs and typed data never enter HTTP logs.
@@ -1123,7 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
     def pilot(self):
         return self.server.pilot
 
-    def send(self, code, value=None, content_type='application/json'):
+    def send(self, code, value=None, content_type='application/json', headers=None):
         data = b'' if value is None else value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header('Content-Type', content_type)
@@ -1132,6 +1158,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Connection', 'close')
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.close_connection = True
         try:
@@ -1154,8 +1182,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_origin():
             return self.send(403, {'error': 'Origin not allowed'})
+        if self.path == '/watch' or self.path.startswith('/watch/'):
+            return video_get(self)
         if self.path == '/health':
-            return self.send(200, {'service': 'iPad Pilot', 'version': '1.2.0'})
+            return self.send(200, {'service': 'iPad Pilot', 'version': '1.3.0'})
         if self.path == '/touch-test':
             return self.send(200, (ROOT / 'touch-test.html').read_bytes(), 'text/html; charset=utf-8')
         if self.path == '/local/status' and self.admin_authorized():
@@ -1175,7 +1205,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {'error': 'Origin not allowed'})
         admin = self.path.startswith('/local/') and self.admin_authorized()
         mcp = self.mcp_authorized()
-        if not admin and not mcp:
+        viewer = self.path in ('/watch/open', '/watch/heartbeat', '/watch/leave')
+        if not admin and not mcp and not viewer:
             return self.send(404, {'error': 'Not found'})
         try:
             length = int(self.headers.get('Content-Length', '0'))
@@ -1188,6 +1219,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
         except (ValueError, json.JSONDecodeError):
             return self.send(400, {'error': 'Invalid JSON request'})
+        if viewer:
+            return video_post(self, body)
         if admin:
             try:
                 if self.path == '/local/tool':
@@ -1211,7 +1244,7 @@ class Handler(BaseHTTPRequestHandler):
             requested = params.get('protocolVersion')
             result = {'protocolVersion': requested if requested in VERSIONS else VERSIONS[0],
                       'capabilities': {'tools': {'listChanged': False}},
-                      'serverInfo': {'name': 'ipad-pilot', 'version': '1.2.0'}, 'instructions': INSTRUCTIONS}
+                      'serverInfo': {'name': 'ipad-pilot', 'version': '1.3.0'}, 'instructions': INSTRUCTIONS}
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':
@@ -1289,6 +1322,7 @@ def main():
         pilot.spawn('awake', ['/usr/bin/caffeinate', '-s', '-w', str(os.getpid())])
         threading.Thread(target=pilot.start_tunnel, daemon=True).start()
         threading.Thread(target=pilot.monitor, daemon=True).start()
+        threading.Thread(target=pilot.video.run, daemon=True).start()
     try:
         status_tick = 0
         while not pilot.closing.wait(1):

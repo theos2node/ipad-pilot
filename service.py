@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Install/control the current user's dedicated iPad Pilot LaunchAgent."""
 import argparse
+import fcntl
+import time
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,16 @@ def main():
         launch('bootout', target, check=False)
         STATE.mkdir(parents=True, exist_ok=True)
         DATA.mkdir(parents=True, exist_ok=True)
+        owner_lock = (DATA / 'app.lock').open('a')
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    parser.error('Pilot is still running. Quit the standalone app before installing.')
+                time.sleep(0.25)
         PLIST.parent.mkdir(parents=True, exist_ok=True)
         runtime = STATE / 'runtime'
         if runtime.exists():
@@ -54,7 +66,15 @@ def main():
         PLIST.write_bytes(plistlib.dumps(config))
         PLIST.chmod(0o600)
         (DATA / 'service.json').write_text(json.dumps({'label': LABEL, 'state_dir': str(STATE)}))
-        launch('bootstrap', DOMAIN, str(PLIST))
+        owner_lock.close()
+        # launchd can retain a just-removed job briefly after bootout returns.
+        for attempt in range(10):
+            result = subprocess.run(['/bin/launchctl', 'bootstrap', DOMAIN, str(PLIST)], capture_output=True, text=True)
+            if result.returncode == 0:
+                break
+            if attempt == 9:
+                raise RuntimeError('LaunchAgent bootstrap failed: ' + result.stderr.strip())
+            time.sleep(0.5)
         print('Background service installed. Status window is optional.')
     elif args.action == 'start':
         launch('bootstrap', DOMAIN, str(PLIST), check=False)

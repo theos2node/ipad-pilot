@@ -8,6 +8,8 @@ mkdir -p "$PILOT_APP/Contents/MacOS" "$PILOT_APP/Contents/Resources/profiles"
 if [[ ! -x "$PILOT_APP/Contents/MacOS/iPadPilot" || "$TASK_ROOT/native/Main.swift" -nt "$PILOT_APP/Contents/MacOS/iPadPilot" ]]; then
   swiftc -parse-as-library -O -framework AppKit -framework Security -target arm64-apple-macosx14.0 "$TASK_ROOT/native/Main.swift" -o "$PILOT_APP/Contents/MacOS/iPadPilot"
 fi
+cp "$TASK_ROOT/live_video.py" "$PILOT_APP/Contents/Resources/live_video.py"
+ditto "$TASK_ROOT/web" "$PILOT_APP/Contents/Resources/web"
 cp "$TASK_ROOT/backend.py" "$PILOT_APP/Contents/Resources/backend.py"
 cp "$TASK_ROOT/touch-test.html" "$PILOT_APP/Contents/Resources/touch-test.html"
 if [[ ! -x "$PILOT_APP/Contents/Resources/touch-transport" || "$TASK_ROOT/native/TouchTransport.m" -nt "$PILOT_APP/Contents/Resources/touch-transport" ]]; then
@@ -19,6 +21,13 @@ if [[ ! -x "$PILOT_APP/Contents/Resources/touch-transport" || "$TASK_ROOT/native
     "$TASK_ROOT/native/TouchTransport.m" -o "$PILOT_APP/Contents/Resources/touch-transport"
   codesign --force --sign - "$PILOT_APP/Contents/Resources/touch-transport"
 fi
+PILOT_VIDEO="$PILOT_APP/Contents/Resources/Pilot Video.app"
+mkdir -p "$PILOT_VIDEO/Contents/MacOS"
+if [[ ! -x "$PILOT_VIDEO/Contents/MacOS/PilotVideo" || "$TASK_ROOT/native/VideoStream.swift" -nt "$PILOT_VIDEO/Contents/MacOS/PilotVideo" ]]; then
+  swiftc -O -framework AppKit -framework AVFoundation -framework CoreMediaIO -framework VideoToolbox "$TASK_ROOT/native/VideoStream.swift" -o "$PILOT_VIDEO/Contents/MacOS/PilotVideo"
+fi
+cp "$TASK_ROOT/native/VideoStream-Info.plist" "$PILOT_VIDEO/Contents/Info.plist"
+codesign --force --sign - "$PILOT_VIDEO"
 if [[ -f "$TASK_ROOT/THIRD_PARTY_NOTICES.txt" ]]; then
   cp "$TASK_ROOT/THIRD_PARTY_NOTICES.txt" "$PILOT_APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 fi
@@ -35,8 +44,8 @@ cat > "$PILOT_APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>iPadPilot</string>
 <key>CFBundleIdentifier</key><string>com.theodorepasquier.ipad-pilot</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.2.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.3.0</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
