@@ -251,7 +251,7 @@ class Pilot:
         self.action_lock = threading.Lock()
         self.epoch = 0
         self.closing = threading.Event()
-        self.enabled = True
+        self.enabled = self.config.get('remote_enabled', True)
         self.devices = []
         self.usb_udids = []
         self.device = None
@@ -268,6 +268,15 @@ class Pilot:
         self.last_client_at = None
         self.busy = False
         self.unlock_blocked = False
+        self.managed_service = False
+        self.verified_at = None
+        self.verified_mono = 0
+        self.retry_count = 0
+        self.retry_at = 0
+        self.recovery_paused = False
+        self.last_error = None
+        self.child_records = {}
+        self.service_dir = None
         self._profile_cache = None
         self.notes_dir = self.directory / 'Notes'
         self.notes_dir.mkdir(exist_ok=True, mode=0o700)
@@ -330,7 +339,7 @@ class Pilot:
             base = self.config.get('public_url', '').rstrip('/')
             return {'phase': self.phase, 'message': self.message, 'enabled': self.enabled,
                     'device': self.device, 'devices': self.devices, 'usb_detected': bool(self.usb_udids), 'profile': self.profile(),
-                    'frame_id': self.frame_id,
+                    'frame_id': self.frame_id, **self.health_status(),
                     'mcp_url': f'{base}/mcp/{self.config["mcp_secret"]}' if base else '',
                     'tunnel_ready': self.tunnel_ready, 'tunnel_message': self.tunnel_message,
                     'events': list(self.events), 'busy': self.busy, 'last_client_at': self.last_client_at}
@@ -339,6 +348,7 @@ class Pilot:
         # Never expose local admin credentials, paths, MCP secret or tunnel config.
         return {'phase': self.phase, 'message': self.message, 'enabled': self.enabled,
                 'device': self.device, 'profile': self.profile(), 'busy': self.busy,
+                'usb_detected': bool(self.usb_udids), **self.health_status(),
                 'touch_capabilities': {'engine': 'CoreDevice' if self.native_enabled() else 'WebDriverAgent',
                                        'max_fingers': 5 if self.native_enabled() else 2, 'independent_start_times': self.native_enabled(),
                                        'max_duration_ms': self.profile()['max_gesture_ms']},
@@ -350,18 +360,101 @@ class Pilot:
                     int(platform.mac_ver()[0].split('.')[0] or '0') >= 27 and
                     (ROOT / 'touch-transport').is_file())
 
+    def health_status(self):
+        age = None if self.verified_at is None else max(0, time.monotonic() - self.verified_mono)
+        return {'service_mode': 'background' if self.managed_service else 'app',
+                'control_verified': bool(self.session and self.phase == 'ready' and age is not None and age < 60),
+                'last_verified_at': self.verified_at,
+                'verification_age_seconds': None if age is None else round(age),
+                'recovery': {'attempts': self.retry_count, 'paused': self.recovery_paused,
+                             'retry_in_seconds': max(0, round(self.retry_at - time.monotonic())) if self.retry_at else None,
+                             'last_error': self.last_error},
+                'keep_awake': 'AC power only' if self.children.get('awake') and self.children['awake'].poll() is None else 'inactive'}
+
+    def verified(self):
+        self.verified_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        self.verified_mono = time.monotonic()
+
+    def reset_recovery(self):
+        self.retry_count, self.retry_at, self.recovery_paused = 0, 0, False
+        self.last_error = None
+
+    def failed(self, error):
+        self.last_error = str(error)[:700]
+        self.retry_count += 1
+        self.recovery_paused = self.retry_count >= 5 or 'enabling automation mode' in self.last_error.lower()
+        self.retry_at = 0 if self.recovery_paused else time.monotonic() + (5, 15, 30, 60)[min(self.retry_count - 1, 3)]
+        self.phase = 'needs_authorization' if 'enabling automation mode' in self.last_error.lower() else 'error'
+        self.message = self.last_error + (' Recovery paused; resolve the cause and click Reconnect.' if self.recovery_paused else ' Automatic recovery scheduled.')
+        self.log(self.message)
+
+    def reap_previous_children(self):
+        path = self.directory / 'children.json'
+        try:
+            records = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        for record in records.values():
+            try:
+                pid = record['pid']
+                identity = command(['ps', '-p', str(pid), '-o', 'lstart=', '-o', 'command='], timeout=3).strip()
+                # Exact process birth time + command and dedicated group, never name-only killing.
+                if identity == record['identity'] and os.getpgid(pid) == pid:
+                    os.killpg(pid, signal.SIGTERM)
+                    for _ in range(20):
+                        time.sleep(.1)
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                    else:
+                        if command(['ps', '-p', str(pid), '-o', 'lstart=', '-o', 'command='], timeout=3).strip() == identity:
+                            os.killpg(pid, signal.SIGKILL)
+            except (KeyError, OSError, PilotError, subprocess.TimeoutExpired):
+                continue
+        path.unlink(missing_ok=True)
+
+    def write_service_status(self):
+        if self.service_dir:
+            save_json(self.service_dir / 'status.json', {'recorded_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                      'pid': os.getpid(), 'phase': self.phase, 'message': self.message,
+                      'enabled': self.enabled, 'tunnel_ready': self.tunnel_ready, **self.health_status()})
+
     def spawn(self, key, args):
-        log = (self.directory / f'{key}.log').open('wb')
-        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        # Drain bounded logs independently so noisy helpers cannot fill the disk.
+        path = self.directory / f'{key}.log'
+        path.write_bytes(b'')
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
-        log.close()
+        def drain():
+            try:
+                with p.stdout:
+                    while True:
+                        chunk = p.stdout.read1(8192)
+                        if not chunk:
+                            break
+                        if path.exists() and path.stat().st_size + len(chunk) > 2 * 1024 * 1024:
+                            path.replace(path.with_suffix('.previous.log'))
+                        with path.open('ab') as output:
+                            output.write(chunk)
+            except OSError:
+                pass
+        threading.Thread(target=drain, daemon=True).start()
         with self.lock:
             self.children[key] = p
+            try:
+                identity = command(['ps', '-p', str(p.pid), '-o', 'lstart=', '-o', 'command='], timeout=3).strip()
+                self.child_records[key] = {'pid': p.pid, 'identity': identity}
+                save_json(self.directory / 'children.json', self.child_records)
+            except (PilotError, subprocess.TimeoutExpired):
+                pass
         return p
 
     def kill(self, key):
         with self.lock:
             p = self.children.pop(key, None)
+            self.child_records.pop(key, None)
+            save_json(self.directory / 'children.json', self.child_records)
         if p is not None and p.poll() is None:
             try:
                 os.killpg(p.pid, signal.SIGTERM)
@@ -376,23 +469,30 @@ class Pilot:
                 pass
 
     def start_tunnel(self):
-        try:
-            config = self.directory / 'tunnel.yml'
-            if not config.exists():
-                self.tunnel_message = 'Cloudflare is not configured. See the setup guide.'
+        config = self.directory / 'tunnel.yml'
+        if not config.exists():
+            self.tunnel_message = 'Cloudflare is not configured. See the setup guide.'
+            return
+        for attempt in range(5):
+            if self.closing.is_set():
                 return
-            p = self.spawn('cloudflare', ['cloudflared', 'tunnel', '--config', str(config),
-                                          '--no-autoupdate', 'run'])
-            while not self.closing.wait(2):
-                log = (self.directory / 'cloudflare.log').read_text(errors='replace')[-12000:]
-                self.tunnel_ready = p.poll() is None and 'Registered tunnel connection' in log
-                self.tunnel_message = 'Cloudflare connected' if self.tunnel_ready else 'Connecting to Cloudflare…'
-                if p.poll() is not None:
-                    self.tunnel_ready = False
-                    self.tunnel_message = 'Cloudflare stopped. Relaunch the app to reconnect.'
-                    return
-        except Exception as e:
-            self.tunnel_message = f'Cloudflare unavailable: {type(e).__name__}'
+            try:
+                p = self.spawn('cloudflare', ['cloudflared', 'tunnel', '--config', str(config),
+                                              '--no-autoupdate', 'run'])
+                while not self.closing.wait(2):
+                    log = (self.directory / 'cloudflare.log').read_text(errors='replace')[-12000:]
+                    self.tunnel_ready = p.poll() is None and (self.tunnel_ready or 'Registered tunnel connection' in log)
+                    self.tunnel_message = 'Cloudflare connected' if self.tunnel_ready else 'Connecting to Cloudflare…'
+                    if p.poll() is not None:
+                        break
+            except Exception:
+                pass
+            self.tunnel_ready = False
+            self.tunnel_message = 'Cloudflare unavailable; retrying.'
+            self.kill('cloudflare')
+            if self.closing.wait(min(60, 5 * 2 ** attempt)):
+                return
+        self.tunnel_message = 'Cloudflare recovery paused. Restart the background service.'
 
     def discover(self):
         udids = command(['idevice_id', '-l'], timeout=5).split()
@@ -425,8 +525,74 @@ class Pilot:
                           'developer_mode': d.get('developerModeStatus') == 'enabled'})
         return found
 
+    def device_unlocked(self, device):
+        try:
+            command(['xcrun', 'devicectl', 'device', 'info', 'lockState', '--device', device['udid'], '--timeout', '5'], timeout=8)
+            return True
+        except PilotError as e:
+            if any(word in str(e).lower() for word in ('locked', 'not been unlocked recently')):
+                return False
+            raise
+
+    def check_health(self):
+        if not self.session or time.monotonic() - self.verified_mono < 25:
+            return
+        # Never interrupt a user action or replay it when recovering a session.
+        if not self.action_lock.acquire(blocking=False):
+            return
+        try:
+            if not self.session or not self.enabled:
+                return
+            p = self.children.get('wda')
+            if p is not None and p.poll() is not None:
+                raise PilotError('iPad helper exited.')
+            self.api('GET', self.path('/wda/activeAppInfo'), timeout=5)
+            self.verified()
+        except Exception as e:
+            self.disconnect('Control health check failed.')
+            if self.enabled:
+                self.failed(e)
+        finally:
+            self.action_lock.release()
+
+    def monitor_once(self):
+        found = self.discover()
+        with self.lock:
+            self.devices = found
+            selected = self.config.get('device_udid')
+            target = next((d for d in found if d['udid'] == selected), None)
+            if not target and len(found) == 1:
+                target = found[0]
+        if self.device and not any(d['udid'] == self.device['udid'] for d in found):
+            with self.action_lock:
+                self.disconnect('iPad unplugged. Reconnect it to resume.')
+            self.reset_recovery()
+        if not self.enabled:
+            self.phase, self.message = 'stopped', 'Remote control stopped.'
+            return
+        if not found:
+            self.reset_recovery()
+            self.phase, self.message = 'waiting', 'Plug in and unlock your iPad.'
+        elif len(found) > 1 and not target:
+            self.phase, self.message = 'waiting', 'Choose which wired iPad to use.'
+        elif target and self.config['auto_connect'] and not self.session:
+            if self.recovery_paused or time.monotonic() < self.retry_at:
+                return
+            # Wait quietly at the lock gate; do not repeatedly launch XCTest.
+            if not self.device_unlocked(target):
+                self.phase, self.message = 'needs_unlock', 'Unlock the iPad once. Waiting; no input sent.'
+                self.retry_at = time.monotonic() + 30
+                return
+            try:
+                self.connect(target)
+                self.reset_recovery()
+            except Exception as e:
+                if self.enabled:
+                    self.failed(e)
+        if self.session and self.phase == 'ready':
+            self.check_health()
+
     def monitor(self):
-        attempted = None
         while not self.closing.is_set():
             try:
                 missing = [name for name in ('idevice_id', 'iproxy', 'xcodebuild') if not shutil.which(name)]
@@ -434,37 +600,11 @@ class Pilot:
                     missing.append('full Xcode / devicectl')
                 if missing:
                     raise PilotError('Missing: ' + ', '.join(missing))
-                found = self.discover()
-                with self.lock:
-                    self.devices = found
-                    selected = self.config.get('device_udid')
-                    target = next((d for d in found if d['udid'] == selected), None)
-                    if not target and len(found) == 1:
-                        target = found[0]
-                    disconnected = self.device and not any(d['udid'] == self.device['udid'] for d in found)
-                if disconnected:
-                    self.disconnect('iPad unplugged. Reconnect it to resume.')
-                    attempted = None
-                if not found:
-                    attempted = None
-                    if self.phase != 'stopped':
-                        self.phase, self.message = 'waiting', 'Plug in and unlock your iPad.'
-                elif len(found) > 1 and not target:
-                    self.phase, self.message = 'waiting', 'Choose which wired iPad to use.'
-                elif target and self.enabled and self.config['auto_connect'] and not self.session:
-                    attempt = (target['udid'], self.epoch)
-                    if attempted != attempt:
-                        attempted = attempt
-                        self.connect(target)
-                if self.session and self.phase == 'ready':
-                    p = self.children.get('wda')
-                    if p is not None and p.poll() is not None:
-                        self.disconnect('iPad helper stopped. Click Reconnect.')
-                        self.phase = 'error'
+                self.monitor_once()
             except Exception as e:
-                if self.enabled:
-                    self.phase, self.message = 'error', str(e)[:700]
-            self.closing.wait(3 if self.session else 15)
+                if self.enabled and not self.recovery_paused and time.monotonic() >= self.retry_at:
+                    self.failed(e)
+            self.closing.wait(5 if self.session else 10)
 
     def connect(self, device):
         with self.action_lock:
@@ -495,6 +635,8 @@ class Pilot:
             port = free_port()
             self.endpoint = f'http://127.0.0.1:{port}'
             self.spawn('usb', ['iproxy', '-u', device['udid'], '-l', '-s', '127.0.0.1', f'{port}:8100'])
+            for old in sorted(self.directory.glob('run-*.xcresult'), key=lambda p: p.stat().st_mtime)[:-2]:
+                shutil.rmtree(old, ignore_errors=True)
             result = self.directory / ('run-' + uuid.uuid4().hex[:10] + '.xcresult')
             p = self.spawn('wda', ['xcodebuild', 'test-without-building', '-xctestrun', str(tests[0]),
                                    '-destination', f'platform=iOS,id={device["udid"]}',
@@ -505,6 +647,9 @@ class Pilot:
                 while time.monotonic() < deadline:
                     if self.closing.is_set() or generation != self.epoch or not self.enabled:
                         raise PilotError('Connection stopped.')
+                    log = (self.directory / 'wda.log').read_text(errors='replace')[-12000:]
+                    if 'Timed out while enabling automation mode' in log:
+                        raise PilotError('Timed out while enabling automation mode. Authorize Xcode on the iPad once.')
                     if p.poll() is not None:
                         raise PilotError('The iPad helper could not start. Unlock the iPad; check WDA signing and wda.log, then Reconnect.')
                     try:
@@ -528,6 +673,7 @@ class Pilot:
                 save_json(self.config_path, self.config)
                 self.log(f'Connected to {device["model"]} over USB.')
                 self.capture()
+                self.verified()
             except Exception:
                 self.session = None
                 self.kill('wda')
@@ -640,6 +786,8 @@ class Pilot:
 
     def disconnect(self, reason='Stopped. Click Resume when you are ready.'):
         self.epoch += 1
+        self.verified_at = None
+        self.verified_mono = 0
         self.observation = None
         self.session, session = None, self.session
         if session and self.endpoint:
@@ -658,6 +806,8 @@ class Pilot:
         # Revoke remote access immediately, even during a WDA request. All gestures
         # are finite; stopping WDA cancels its synthesizer, with no replay on resume.
         self.enabled = False
+        self.config['remote_enabled'] = False
+        save_json(self.config_path, self.config)
         self.epoch += 1
         self.phase, self.message = 'stopped', 'Remote control stopped.'
         self.observation = None
@@ -677,6 +827,9 @@ class Pilot:
             with self.action_lock:
                 self.disconnect('Reconnecting…')
                 self.enabled = True
+                self.config['remote_enabled'] = True
+                save_json(self.config_path, self.config)
+                self.reset_recovery()
                 self.unlock_blocked = False
                 self.epoch += 1
             return {'ok': True}
@@ -897,6 +1050,7 @@ class Pilot:
         self.epoch += 1
         # Stop remote ingress first, then the device helper and USB forwarder.
         self.kill('cloudflare')
+        self.kill('awake')
         self.kill('touch')
         if self.session and self.endpoint:
             try:
@@ -960,7 +1114,7 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    server_version = 'iPadPilot/1.1'
+    server_version = 'iPadPilot/1.2'
 
     def log_message(self, *_):
         pass  # Capability URLs and typed data never enter HTTP logs.
@@ -1001,7 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_origin():
             return self.send(403, {'error': 'Origin not allowed'})
         if self.path == '/health':
-            return self.send(200, {'service': 'iPad Pilot', 'version': '1.1.0'})
+            return self.send(200, {'service': 'iPad Pilot', 'version': '1.2.0'})
         if self.path == '/touch-test':
             return self.send(200, (ROOT / 'touch-test.html').read_bytes(), 'text/html; charset=utf-8')
         if self.path == '/local/status' and self.admin_authorized():
@@ -1057,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
             requested = params.get('protocolVersion')
             result = {'protocolVersion': requested if requested in VERSIONS else VERSIONS[0],
                       'capabilities': {'tools': {'listChanged': False}},
-                      'serverInfo': {'name': 'ipad-pilot', 'version': '1.1.0'}, 'instructions': INSTRUCTIONS}
+                      'serverInfo': {'name': 'ipad-pilot', 'version': '1.2.0'}, 'instructions': INSTRUCTIONS}
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':
@@ -1099,6 +1253,7 @@ def main():
     parser.add_argument('--admin-token-file', required=True)
     parser.add_argument('--parent-pid', type=int)
     parser.add_argument('--no-hardware', action='store_true')
+    parser.add_argument('--managed-service', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
     directory = Path(args.data_dir)
@@ -1109,10 +1264,19 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit('iPad Pilot is already running.')
-    token = Path(args.admin_token_file).read_text().strip()
+    token_path = Path(args.admin_token_file)
+    if args.managed_service:
+        token_path.write_text(secrets.token_hex(32))
+        token_path.chmod(0o600)
+    token = token_path.read_text().strip()
     if len(token) < 32:
         sys.exit('Invalid local app token.')
     pilot = Pilot(directory, token, args.port)
+    pilot.managed_service = args.managed_service
+    if args.managed_service:
+        marker = json.loads((directory / 'service.json').read_text())
+        pilot.service_dir = Path(marker['state_dir'])
+    pilot.reap_previous_children()
     server = Server(('127.0.0.1', args.port), Handler)
     server.pilot = pilot
     def stop(*_):
@@ -1121,14 +1285,22 @@ def main():
     signal.signal(signal.SIGINT, stop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if not args.no_hardware:
+        # -s prevents system sleep on AC power only; the display may sleep.
+        pilot.spawn('awake', ['/usr/bin/caffeinate', '-s', '-w', str(os.getpid())])
         threading.Thread(target=pilot.start_tunnel, daemon=True).start()
         threading.Thread(target=pilot.monitor, daemon=True).start()
     try:
+        status_tick = 0
         while not pilot.closing.wait(1):
+            if status_tick % 10 == 0:
+                pilot.write_service_status()
+            status_tick += 1
             if args.parent_pid and os.getppid() != args.parent_pid:
                 break
     finally:
         pilot.close()
+        pilot.phase, pilot.message = 'stopped', 'Background service stopped.'
+        pilot.write_service_status()
         server.shutdown()
         server.server_close()
 

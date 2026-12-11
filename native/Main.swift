@@ -48,6 +48,9 @@ import Security
     func start() {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("service.json").path) {
+                return // launchd owns the backend; closing this UI must not stop it.
+            }
             var bytes = [UInt8](repeating: 0, count: 32)
             guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { throw NSError(domain: "Random", code: 1) }
             token = bytes.map { String(format: "%02x", $0) }.joined()
@@ -71,6 +74,7 @@ import Security
         } catch { label.stringValue = "Service failed: \(error.localizedDescription)" }
     }
     func request(_ path: String, body: [String: Any]? = nil, completion: @escaping (Data?) -> Void) {
+        token = (try? String(contentsOf: directory.appendingPathComponent("admin.token"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
         var request = URLRequest(url: URL(string: "http://127.0.0.1:8769/local/" + path)!)
         request.timeoutInterval = 5
         request.setValue(token, forHTTPHeaderField: "X-Pilot-Admin")
@@ -78,7 +82,7 @@ import Security
             request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
-        URLSession.shared.dataTask(with: request) { data, _, _ in DispatchQueue.main.async { completion(data) } }.resume()
+        URLSession.shared.dataTask(with: request) { data, response, _ in DispatchQueue.main.async { completion((response as? HTTPURLResponse)?.statusCode == 200 ? data : nil) } }.resume()
     }
     func poll() {
         guard !polling else { return }
@@ -93,7 +97,7 @@ import Security
             let tunnel = s["tunnel_ready"] as? Bool ?? false
             let device = (s["device"] as? [String: Any])?["model"] as? String ?? ((s["usb_detected"] as? Bool == true) ? "Detected · preparing control" : "No wired iPad")
             let profile = (s["profile"] as? [String: Any])?["name"] as? String ?? "General"
-            let summary = "\(phase == "ready" && tunnel ? "All systems up" : "Needs attention")\n\nUSB: \(device)\nControl: \(s["message"] as? String ?? phase)\nMCP: \(s["tunnel_message"] as? String ?? "unconfigured")\nProfile: \(profile)"
+            let summary = "\(phase == "ready" && tunnel && s["control_verified"] as? Bool == true ? "All systems up" : "Needs attention")\n\nUSB: \(device)\nControl: \(s["message"] as? String ?? phase)\nMCP: \(s["tunnel_message"] as? String ?? "unconfigured")\nProfile: \(profile)"
             if self.label.stringValue != summary { self.label.stringValue = summary }
         }
     }

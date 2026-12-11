@@ -6,7 +6,7 @@ The AI supplies decisions. Pilot supplies observations and bounded input. It doe
 
 ## Implementation
 
-- Small AppKit status window: connection health, missing prerequisites, Stop, Reconnect and Copy MCP URL. Closing the window keeps Pilot running; quitting shuts down its helpers.
+- Small AppKit status window: connection health, missing prerequisites, Stop, Reconnect and Copy MCP URL. An optional LaunchAgent keeps control running independently of the window, with AC keep-awake, verified health checks and bounded recovery. Standalone mode still stops when the app quits.
 - Python standard-library HTTP/MCP service bound to loopback. No Electron, SwiftUI UI, Python imaging packages, or continuous preview stream.
 - Signed WebDriverAgent/XCTest runner for screenshots, interface metadata and app management.
 - Native CoreDevice touch helper for up to five independently timed contacts on the tested macOS/iPadOS 27 setup.
@@ -37,6 +37,8 @@ This repository does not include a pre-signed runner, provisioning profiles, App
 ## Connect
 
 Launch `dist/iPad Pilot.app`. Configuration and private runtime data live under `~/Library/Application Support/iPad Pilot/`. Configure your own named Cloudflare Tunnel and `public_url`; see [deployment](docs/deployment.md). Use Copy MCP URL to connect your AI host to the exact Mac that physically has the iPad.
+
+For a dedicated host, install the background service with `python3 service.py install --app "$HOME/Applications/iPad Pilot.app"`. Quit the standalone app first. See [the dedicated-device workflow](docs/dedicated-device.md) for settings, service controls and recovery behavior.
 
 The default port is `127.0.0.1:8769`. The full `/mcp/<random-capability>` path is a credential. A separate per-launch token protects local administration. The HTTP root does not expose device control. Never publish either token.
 

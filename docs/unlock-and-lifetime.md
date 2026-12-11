@@ -24,14 +24,18 @@ Apple's Developer Tools engineer explains that the additional approval can recur
 ## Keeping the current setup available
 
 - Keep the host Mac awake, Pilot running, and USB connected.
-- Closing the status window leaves the process alive. Quitting stops the backend, tunnel and device helper.
+- In standalone mode, closing the status window leaves the process alive; quitting stops its helpers. In managed mode the optional UI can quit while the background service continues.
 - The tested iPad screen sleep did not end its existing authorized session.
 - Avoid unnecessary Stop/Reconnect cycles: they stop and recreate the helper.
 - Neither keeping the screen awake nor sending heartbeats guarantees renewal of Apple's authorization.
-- Reboots, crashes, disconnects and expired authorization can require owner action. No login service or periodic unlock job is installed by this source.
+- Reboots, crashes, disconnects and expired authorization can require owner action. The optional login service is installed explicitly; no periodic passcode-entry job is installed.
 
 ## Unofficial recovery research
 
 [ipb](https://github.com/ipbtools/ipb) documents independent CoreDevice HID and screen-capture/stream paths without XCTest. Pilot already uses a related native touch mechanism. An independent observation-plus-input path could be investigated for recovery when WDA is unavailable. Whether it accepts input on the specific Xcode authorization prompt is unverified here. No bypass or automatic trust-prompt approval is implemented.
 
 A hardware keyboard/mouse bridge is a separate possible control channel, also untested for this prompt. Removing the device passcode was discussed as a tradeoff, but was not performed.
+
+## Dedicated operation
+
+The optional background service, AC keep-awake assertion, persisted Stop, periodic health verification and bounded retries are now implemented. See [dedicated-device workflow](dedicated-device.md). These measures do not bypass Apple authentication or guarantee an immortal XCTest session.

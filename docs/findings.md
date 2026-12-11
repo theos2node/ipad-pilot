@@ -43,3 +43,7 @@ A CPU-only GitHub workflow runs these tests. It does not build or sign WDA, inte
 - [Appium device preparation](https://appium.github.io/appium-xcuitest-driver/latest/device-preparation/)
 - [ipb CoreDevice research](https://github.com/ipbtools/ipb)
 - [pymobiledevice3](https://github.com/doronz88/pymobiledevice3)
+
+## Dedicated host service update
+
+The dedicated-device implementation adds an optional LaunchAgent, AC-only keep-awake assertion, fresh helper verification, bounded recovery, durable Stop and bounded child logs. The automated suite now has 28 passing tests, including a real headless-process restart/token-rotation test. See [setup and limitations](dedicated-device.md). Removing the device passcode and disabling Auto-Lock remain owner-controlled prerequisites; these are separate from developer/UI-automation authorization.

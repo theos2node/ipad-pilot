@@ -37,6 +37,8 @@ The app does not currently return a host label in every remote status response. 
 
 ## Runtime lifetime
 
-The GUI owns the backend. Its parent-process watcher and quit cleanup stop the tunnel, WDA runner and USB forwarder. Closing the status window leaves the app running; quitting it stops the service. No LaunchAgent, keep-awake power change or login item is installed by default.
+Standalone mode ties the backend to the GUI process. The optional `service.py` installer creates a per-user LaunchAgent, copies runtime resources beneath `~/Applications/KagamiBridge/workspace/services/ipad-pilot/`, and makes the GUI an optional status client. The service starts after login and restarts after exit; it is not a pre-login daemon and cannot bypass FileVault login after reboot.
 
-Keep the host awake and connected for availability. A future standalone service could preserve the device helper across status-UI restarts, but that lifecycle split is not implemented here. Retrying failed authentication indefinitely is not a reliable keepalive strategy.
+A service marker prevents the GUI from starting a second backend. Its local token is regenerated only by the actual backend owner, after acquiring the singleton lock; the GUI rereads it per request. Profiles, notes, the public capability URL and tunnel credentials remain in the existing private data directory. Stop is persisted across restarts; Reconnect/Resume is explicit.
+
+See [dedicated-device setup](dedicated-device.md) for settings, verification and stop/remove commands.

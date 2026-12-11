@@ -246,5 +246,118 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.rpc('ping')[0], 404)
 
 
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.app = pilot.Pilot(self.temp.name, 'a' * 64)
+        self.device = {'udid': 'test-device', 'paired': True, 'developer_mode': True}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_startup_failures_retry_with_backoff_then_pause(self):
+        app = self.app
+        with patch.object(app, 'discover', return_value=[self.device]), patch.object(app, 'device_unlocked', return_value=True), patch.object(app, 'connect', side_effect=pilot.PilotError('startup failed')) as connect, patch.object(pilot.time, 'monotonic', return_value=100):
+            for attempt, delay in enumerate((5, 15, 30, 60), 1):
+                app.retry_at = 0
+                app.monitor_once()
+                self.assertEqual(app.retry_count, attempt)
+                self.assertEqual(app.retry_at, 100 + delay)
+                app.monitor_once()
+                self.assertEqual(connect.call_count, attempt)
+            app.retry_at = 0
+            app.monitor_once()
+            app.monitor_once()
+            self.assertEqual(connect.call_count, 5)
+            self.assertTrue(app.recovery_paused)
+
+    def test_locked_device_waits_without_launching_xcode_or_counting_failures(self):
+        with patch.object(self.app, 'discover', return_value=[self.device]), patch.object(self.app, 'device_unlocked', return_value=False), patch.object(self.app, 'connect') as connect:
+            self.app.monitor_once()
+            self.assertEqual(self.app.phase, 'needs_unlock')
+            self.assertEqual(self.app.retry_count, 0)
+            connect.assert_not_called()
+
+    def test_stale_health_is_not_ready_and_failed_check_invalidates_observation(self):
+        app = self.app
+        app.phase, app.session, app.endpoint = 'ready', 'session', 'http://127.0.0.1:1'
+        app.observation = {'observation_id': 'old'}
+        app.verified()
+        self.assertTrue(app.health_status()['control_verified'])
+        app.verified_mono -= 61
+        self.assertFalse(app.health_status()['control_verified'])
+        with patch.object(app, 'api', side_effect=pilot.PilotError('connection lost')):
+            app.check_health()
+        self.assertIsNone(app.session)
+        self.assertIsNone(app.observation)
+        self.assertEqual(app.retry_count, 1)
+        self.assertEqual(app.phase, 'error')
+
+    def test_stop_survives_restart_and_resume_clears_recovery(self):
+        app = self.app
+        with patch.object(pilot.threading.Thread, 'start'):
+            app.stop()
+        restarted = pilot.Pilot(self.temp.name, 'b' * 64)
+        self.assertFalse(restarted.enabled)
+        with patch.object(restarted, 'discover', return_value=[self.device]), patch.object(restarted, 'connect') as connect:
+            restarted.monitor_once()
+            connect.assert_not_called()
+        restarted.failed('failed')
+        restarted.admin('resume', {})
+        self.assertTrue(restarted.enabled)
+        self.assertEqual(restarted.retry_count, 0)
+        self.assertTrue(pilot.Pilot(self.temp.name, 'c' * 64).enabled)
+
+    def test_automation_authorization_timeout_pauses_immediately(self):
+        self.app.failed('Timed out while enabling automation mode.')
+        self.assertTrue(self.app.recovery_paused)
+        self.assertEqual(self.app.phase, 'needs_authorization')
+
+
+class ManagedServiceTests(unittest.TestCase):
+    def test_managed_process_rotates_token_and_retains_stop_on_restart(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            token_file = data / 'admin.token'
+            state = data / 'state'
+            state.mkdir()
+            (data / 'service.json').write_text(json.dumps({'state_dir': str(state)}))
+            port = pilot.free_port()
+            token = None
+            for restart in range(2):
+                old_token = token
+                process = subprocess.Popen([pilot.sys.executable, str(Path(pilot.__file__)), '--data-dir', folder,
+                                            '--admin-token-file', str(token_file), '--port', str(port),
+                                            '--managed-service', '--no-hardware'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        try:
+                            token = token_file.read_text().strip()
+                            request = urllib.request.Request(f'http://127.0.0.1:{port}/local/status', headers={'X-Pilot-Admin': token})
+                            status = json.load(urllib.request.urlopen(request, timeout=.5))
+                            break
+                        except (OSError, urllib.error.URLError):
+                            time.sleep(.05)
+                    else:
+                        self.fail('Managed service failed to start')
+                    self.assertEqual(status['service_mode'], 'background')
+                    if restart:
+                        self.assertNotEqual(token, old_token)
+                        self.assertFalse(status['enabled'])
+                    else:
+                        request = urllib.request.Request(f'http://127.0.0.1:{port}/local/stop', data=b'{}', headers={'X-Pilot-Admin': token, 'Content-Type': 'application/json'})
+                        urllib.request.urlopen(request, timeout=1).close()
+                finally:
+                    process.terminate()
+                    _, error = process.communicate(timeout=6)
+                    self.assertEqual(process.returncode, 0, error.decode())
+                snapshot = json.loads((state / 'status.json').read_text())
+                self.assertEqual(snapshot['phase'], 'stopped')
+                self.assertNotIn('mcp_secret', snapshot)
+
+
 if __name__ == '__main__':
     unittest.main()
