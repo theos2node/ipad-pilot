@@ -41,8 +41,9 @@ def main():
         runtime = STATE / 'runtime'
         if runtime.exists():
             shutil.rmtree(runtime)
-        shutil.copytree(source, runtime, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-        shutil.copy2(Path(__file__), STATE / 'service.py')
+        shutil.copytree(source, runtime, symlinks=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        if Path(__file__).resolve() != (STATE / 'service.py').resolve():
+            shutil.copy2(Path(__file__), STATE / 'service.py')
         config = {'Label': LABEL, 'ProgramArguments': [str(args.python.resolve()), str(runtime / 'backend.py'),
                   '--data-dir', str(DATA), '--admin-token-file', str(DATA / 'admin.token'), '--managed-service'],
                   'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 30,

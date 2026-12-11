@@ -44,3 +44,7 @@ python3 "$HOME/Applications/KagamiBridge/workspace/services/ipad-pilot/service.p
 ```
 
 `stop` unloads the LaunchAgent until `start` or the next login. `remove` deletes its LaunchAgent, managed runtime and marker; it retains private profiles, notes and connection credentials. Quit/reopen the UI after removing to return to standalone mode.
+
+## Deployment validation
+
+The dedicated host was switched from GUI ownership to the LaunchAgent. The installed app signature was verified, the GUI displayed current readiness, and quitting it left the same backend running. A controlled backend exit was followed by a launchd restart and a new verified iPad session. The GUI then reattached using the rotated local token and quit again without disturbing the service. Native Home-button and tap commands returned fresh screenshots. The AC-only `PreventSystemSleep` assertion was confirmed through macOS power-management diagnostics.
